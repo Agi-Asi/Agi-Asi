@@ -1,0 +1,199 @@
+From a8e709a49738134e5e704b71fc98e8f50339c07d Mon Sep 17 00:00:00 2001
+From: Arena Agent <arena@a2a.local>
+Date: Thu, 27 Aug 2026 08:05:14 +0000
+Subject: [PATCH] feat: add security hardening skill for agent frameworks
+
+- New skill agent-security-hardening with sections: input validation, path traversal prevention, temp file security, credential handling, tool output sanitization
+- Includes Python, TS, Rust examples from real CVEs and fixes
+- Covers ID validation, URL validation, safe_join, secure temp files, env var handling
+- References OWASP, CWE, and real issues from gptme, deer-flow, etc.
+- Follows skill template with frontmatter
+
+Fixes #2885
+
+Co-authored-by: arena-ai
+---
+ skills/agent-security-hardening/SKILL.md | 171 +++++++++++++++++++++++
+ 1 file changed, 171 insertions(+)
+ create mode 100644 skills/agent-security-hardening/SKILL.md
+
+diff --git a/skills/agent-security-hardening/SKILL.md b/skills/agent-security-hardening/SKILL.md
+new file mode 100644
+index 0000000..67cb557
+--- /dev/null
++++ b/skills/agent-security-hardening/SKILL.md
+@@ -0,0 +1,171 @@
++---
++name: agent-security-hardening
++description: Security best practices for AI agent frameworks - input validation, path traversal prevention, temp file permissions, credential handling
++origin: ECC
++---
++
++# Agent Security Hardening Skill
++
++Security best practices for AI agent frameworks (openclaw, gptme, zeroclaw, qwen-code, etc.) that handle untrusted input and sensitive data.
++
++## When to use
++
++Use this skill when:
++- Building or reviewing agent frameworks
++- Handling file paths from model outputs or tool results
++- Managing temp files with sensitive data
++- Handling env vars for config
++- Reviewing PRs for security issues
++
++## Input Validation
++
++### ID Validation
++
++Always validate IDs (thread_id, session_id, etc.) with allowlist regex:
++
++```python
++import re
++SAFE_ID_PATTERN = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
++
++def validate_id(id_str: str) -> str:
++    if not id_str or not id_str.strip():
++        raise ValueError("ID must not be empty")
++    id_str = id_str.strip()
++    if not SAFE_ID_PATTERN.fullmatch(id_str):
++        raise ValueError(f"Invalid ID: {id_str!r}")
++    return id_str
++```
++
++```ts
++const SAFE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
++function validateId(id: string): string {
++  if (!id?.trim()) throw new Error("ID must not be empty");
++  const trimmed = id.trim();
++  if (!SAFE_ID_PATTERN.test(trimmed)) throw new Error(`Invalid ID: ${trimmed}`);
++  return trimmed;
++}
++```
++
++### URL Validation
++
++```python
++from urllib.parse import urlparse
++
++def validate_url(url: str) -> None:
++    if not url or not url.strip():
++        raise ValueError("URL must not be empty")
++    parsed = urlparse(url.strip())
++    if parsed.scheme not in {"http", "https"}:
++        raise ValueError(f"Scheme {parsed.scheme!r} not allowed")
++    if not parsed.netloc:
++        raise ValueError("URL must have host")
++    if parsed.username or parsed.password:
++        raise ValueError("Embedded credentials not allowed")
++```
++
++## Path Traversal Prevention
++
++Never join user-controlled filename directly:
++
++```python
++# BAD
++path = workspace / user_filename
++
++# GOOD
++from pathlib import Path
++
++def safe_join(workspace: Path, filename: str) -> Path:
++    if not filename or not filename.strip():
++        raise ValueError("Filename must not be empty")
++    filename = filename.strip()
++    if Path(filename).is_absolute():
++        raise ValueError(f"Absolute path not allowed: {filename}")
++    candidate = (workspace / filename).resolve()
++    if not candidate.is_relative_to(workspace.resolve()):
++        raise ValueError(f"Path traversal: {filename}")
++    return candidate
++```
++
++```ts
++import { resolve, isAbsolute, relative } from 'path';
++
++function safeJoin(workspace: string, userPath: string): string {
++  if (!userPath?.trim()) throw new Error("Path must not be empty");
++  const trimmed = userPath.trim();
++  if (isAbsolute(trimmed)) throw new Error(`Absolute not allowed: ${trimmed}`);
++  const resolved = resolve(workspace, trimmed);
++  const rel = relative(resolve(workspace), resolved);
++  if (rel.startsWith('..') || isAbsolute(rel)) throw new Error(`Traversal: ${trimmed}`);
++  return resolved;
++}
++```
++
++## Temp File Security
++
++For sensitive data (API keys, private messages, voice notes), use 0o600:
++
++```python
++import os, tempfile
++from pathlib import Path
++
++fd, path = tempfile.mkstemp(prefix="sensitive-")
++try:
++    os.chmod(path, 0o600)
++    with os.fdopen(fd, 'w') as f:
++        f.write(sensitive_data)
++finally:
++    Path(path).unlink(missing_ok=True)
++```
++
++```rust
++use std::os::unix::fs::PermissionsExt;
++
++let file = tempfile::NamedTempFile::new()?;
++std::fs::set_permissions(file.path(), Permissions::from_mode(0o600))?;
++```
++
++## Env Var Handling
++
++Treat empty/whitespace as unset:
++
++```python
++import os
++from pathlib import Path
++
++def get_env_path(var: str) -> Path | None:
++    val = os.environ.get(var, "").strip()
++    return Path(val) if val else None
++```
++
++```ts
++function getEnvPath(varName: string): string | null {
++  const raw = process.env[varName];
++  if (!raw) return null;
++  const trimmed = raw.trim();
++  return trimmed || null;
++}
++```
++
++Prevents bug where `XDG_DATA_HOME=""` yields `Path("") / "subdir"` -> relative `subdir`.
++
++## Credential Handling
++
++- Never log API keys
++- Use env vars or secure storage
++- Zeroize after use where possible
++- Validate no embedded creds in URLs
++
++## Tool Output Sanitization
++
++- Limit output size (e.g., max 1MB)
++- Sanitize control characters
++- Truncate long outputs
++
++## References
++
++- OWASP Path Traversal Prevention
++- CWE-22, CWE-73, CWE-200
++- gptme #1021, deer-flow thread_id validation
++```
++
++Fixes #2885
+-- 
+2.39.5
+

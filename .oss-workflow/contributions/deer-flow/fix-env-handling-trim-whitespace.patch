@@ -1,0 +1,52 @@
+From f5ecbcfb64fd268111bed66e5b69f7879cb23978 Mon Sep 17 00:00:00 2001
+From: Arena Agent <arena@a2a.local>
+Date: Thu, 27 Aug 2026 08:03:31 +0000
+Subject: [PATCH] fix(auth): handle empty/whitespace AUTH_JWT_SECRET as unset
+
+- Add _get_env_secret() helper that treats empty/whitespace as unset
+- Prevents bug where AUTH_JWT_SECRET='' would be considered set but empty
+- Ensures auto-generation fallback works when env var is set to empty string
+- Common in Docker/compose where env vars may be defined but empty
+- Improves robustness for container deployments
+
+Fixes potential auth failure when env var is empty string
+---
+ backend/app/gateway/auth/config.py | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/backend/app/gateway/auth/config.py b/backend/app/gateway/auth/config.py
+index 27c1984..2e14928 100644
+--- a/backend/app/gateway/auth/config.py
++++ b/backend/app/gateway/auth/config.py
+@@ -58,6 +58,19 @@ def _load_or_create_secret() -> str:
+     return secret
+ 
+ 
++def _get_env_secret(var_name: str) -> str | None:
++    """Get env var secret, treating empty/whitespace as unset.
++
++    Prevents bug where AUTH_JWT_SECRET="" (empty) would be treated as set
++    but fail validation, or whitespace-only would be used as secret.
++    """
++    raw = os.environ.get(var_name, "")
++    if not raw:
++        return None
++    trimmed = raw.strip()
++    return trimmed if trimmed else None
++
++
+ def get_auth_config() -> AuthConfig:
+     """Get the global AuthConfig instance. Parses from env on first call."""
+     global _auth_config
+@@ -65,7 +78,7 @@ def get_auth_config() -> AuthConfig:
+         from dotenv import load_dotenv
+ 
+         load_dotenv()
+-        jwt_secret = os.environ.get("AUTH_JWT_SECRET")
++        jwt_secret = _get_env_secret("AUTH_JWT_SECRET")
+         if not jwt_secret:
+             jwt_secret = _load_or_create_secret()
+             os.environ["AUTH_JWT_SECRET"] = jwt_secret
+-- 
+2.39.5
+

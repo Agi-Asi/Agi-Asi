@@ -1,0 +1,58 @@
+From 288e2fbcd144cd79853df386e69d46cf533a8c4c Mon Sep 17 00:00:00 2001
+From: Arena Agent <arena@a2a.local>
+Date: Thu, 27 Aug 2026 08:00:56 +0000
+Subject: [PATCH] fix(util): harden tiktoken timeout parsing and validation
+
+- Handle negative values by clamping to 0 (skip tiktoken) with debug log
+- Cap excessively large values (>3600s) to prevent hangs
+- Catch TypeError and OverflowError in addition to ValueError
+- Add docstring explaining validation logic
+
+Improves robustness for edge-case env var values set in containers or
+shell profiles. Prevents potential DoS via extremely large timeout.
+
+Fixes: potential crash if env var is set to object or overflows float
+---
+ gptme/util/tokens.py | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/gptme/util/tokens.py b/gptme/util/tokens.py
+index 02d9a9a..a5118ad 100644
+--- a/gptme/util/tokens.py
++++ b/gptme/util/tokens.py
+@@ -31,7 +31,12 @@ logger = logging.getLogger(__name__)
+ 
+ 
+ def _parse_tiktoken_timeout() -> float:
+-    """Parse GPTME_TIKTOKEN_TIMEOUT from the environment, falling back to 5.0."""
++    """Parse GPTME_TIKTOKEN_TIMEOUT from the environment, falling back to 5.0.
++
++    Validates that the value is a finite non-negative number.
++    Negative values are treated as 0 (skip tiktoken).
++    NaN, infinite, or unparsable values fall back to default 5.0 with warning.
++    """
+     raw = os.environ.get("GPTME_TIKTOKEN_TIMEOUT", "5.0")
+     try:
+         val = float(raw)
+@@ -40,8 +45,17 @@ def _parse_tiktoken_timeout() -> float:
+                 f"Invalid GPTME_TIKTOKEN_TIMEOUT value {raw!r} (NaN or infinite); using default 5.0 seconds."
+             )
+             return 5.0
++        # Clamp negative to 0, and cap extremely large values to avoid overflow
++        if val < 0:
++            logger.debug(f"GPTME_TIKTOKEN_TIMEOUT negative ({val}); treating as 0 (skip tiktoken)")
++            return 0.0
++        if val > 3600:
++            logger.warning(
++                f"GPTME_TIKTOKEN_TIMEOUT value {raw!r} exceeds 3600s; capping to 3600"
++            )
++            return 3600.0
+         return val
+-    except ValueError:
++    except (ValueError, TypeError, OverflowError):
+         logger.warning(
+             f"Invalid GPTME_TIKTOKEN_TIMEOUT value {raw!r}; using default 5.0 seconds."
+         )
+-- 
+2.39.5
+

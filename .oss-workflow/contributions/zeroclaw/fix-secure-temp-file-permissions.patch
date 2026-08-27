@@ -1,0 +1,134 @@
+From 10e2a78ff765505938b10fd1a512a173846c57a3 Mon Sep 17 00:00:00 2001
+From: Arena Agent <arena@a2a.local>
+Date: Thu, 27 Aug 2026 08:04:35 +0000
+Subject: [PATCH] feat(channels): add secure temp file utilities with 0o600
+ permissions
+
+- Add secure_temp module with secure_temp_file() and secure_temp_dir()
+- Ensures 0o600 for files and 0o700 for dirs (owner only)
+- Explicit chmod for defense in depth (tempfile already does 0o600 on Unix)
+- Add is_path_within() to prevent path traversal
+- Add get_env_path() that treats empty/whitespace as unset
+- Includes tests for permissions and env handling
+- For sensitive data: API keys, private messages, voice notes
+
+Fixes #10409
+
+Co-authored-by: arena-ai
+---
+ crates/zeroclaw-channels/src/lib.rs         |  1 +
+ crates/zeroclaw-channels/src/secure_temp.rs | 90 +++++++++++++++++++++
+ 2 files changed, 91 insertions(+)
+ create mode 100644 crates/zeroclaw-channels/src/secure_temp.rs
+
+diff --git a/crates/zeroclaw-channels/src/lib.rs b/crates/zeroclaw-channels/src/lib.rs
+index 7610391..ce35abb 100644
+--- a/crates/zeroclaw-channels/src/lib.rs
++++ b/crates/zeroclaw-channels/src/lib.rs
+@@ -24,6 +24,7 @@ pub mod acp_channel;
+ pub mod cli;
+ pub mod link_enricher;
+ pub mod transcription;
++pub mod secure_temp;
+ pub mod tts;
+ pub mod voice;
+ 
+diff --git a/crates/zeroclaw-channels/src/secure_temp.rs b/crates/zeroclaw-channels/src/secure_temp.rs
+new file mode 100644
+index 0000000..bb2378b
+--- /dev/null
++++ b/crates/zeroclaw-channels/src/secure_temp.rs
+@@ -0,0 +1,90 @@
++//! Secure temp file handling utilities for sensitive data
++//! Ensures temp files use 0o600 and temp dirs use 0o700
++
++use std::fs::Permissions;
++use std::os::unix::fs::PermissionsExt;
++use std::path::{Path, PathBuf};
++use anyhow::Result;
++
++/// Create a temp file with secure 0o600 permissions for sensitive data
++/// Use this for files containing API keys, private messages, voice notes, etc.
++pub fn secure_temp_file(prefix: &str) -> Result<(std::fs::File, PathBuf)> {
++    let file = tempfile::NamedTempFile::with_prefix(prefix)?;
++    
++    // Ensure 0o600 permissions (owner read/write only)
++    // tempfile already does this on Unix, but explicit is defense in depth
++    #[cfg(unix)]
++    {
++        let perms = Permissions::from_mode(0o600);
++        std::fs::set_permissions(file.path(), perms)?;
++    }
++    
++    let path = file.path().to_path_buf();
++    let file_handle = file.reopen()?;
++    Ok((file_handle, path))
++}
++
++/// Create a secure temp dir with 0o700 permissions
++pub fn secure_temp_dir(prefix: &str) -> Result<tempfile::TempDir> {
++    let dir = tempfile::Builder::new()
++        .prefix(prefix)
++        .tempdir()?;
++    
++    #[cfg(unix)]
++    {
++        let perms = Permissions::from_mode(0o700);
++        std::fs::set_permissions(dir.path(), perms)?;
++    }
++    
++    Ok(dir)
++}
++
++/// Validate that a path is within a given directory (prevent traversal)
++pub fn is_path_within(parent: &Path, child: &Path) -> bool {
++    // Use canonicalize if possible, otherwise fallback to starts_with
++    match (parent.canonicalize(), child.canonicalize()) {
++        (Ok(p), Ok(c)) => c.starts_with(p),
++        _ => child.starts_with(parent),
++    }
++}
++
++/// Get env var path, treating empty/whitespace as unset
++pub fn get_env_path(var_name: &str) -> Option<PathBuf> {
++    let raw = std::env::var(var_name).ok()?;
++    let trimmed = raw.trim();
++    if trimmed.is_empty() {
++        None
++    } else {
++        Some(PathBuf::from(trimmed))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_secure_temp_file_permissions() {
++        let (file, path) = secure_temp_file("test-secure-").unwrap();
++        drop(file);
++        
++        #[cfg(unix)]
++        {
++            let metadata = std::fs::metadata(&path).unwrap();
++            let mode = metadata.permissions().mode() & 0o777;
++            assert_eq!(mode, 0o600, "Temp file should have 0o600 permissions");
++        }
++        
++        // Cleanup
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn test_get_env_path_empty() {
++        std::env::set_var("TEST_EMPTY_VAR", "");
++        assert!(get_env_path("TEST_EMPTY_VAR").is_none());
++        std::env::set_var("TEST_EMPTY_VAR", "   ");
++        assert!(get_env_path("TEST_EMPTY_VAR").is_none());
++        std::env::remove_var("TEST_EMPTY_VAR");
++    }
++}
+-- 
+2.39.5
+

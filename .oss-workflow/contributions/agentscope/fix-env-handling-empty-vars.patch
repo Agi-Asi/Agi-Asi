@@ -1,0 +1,55 @@
+From 1129ba0fd3283e02ed3ed9707667587a6e84b868 Mon Sep 17 00:00:00 2001
+From: Arena Agent <arena@a2a.local>
+Date: Thu, 27 Aug 2026 08:04:18 +0000
+Subject: [PATCH] fix(utils): handle empty/whitespace env vars as unset
+
+- Add get_env_path() and get_env_str() helpers that treat empty/whitespace as unset
+- Prevents bug where XDG_DATA_HOME='' yields Path('') / 'subdir' -> relative 'subdir'
+- Improves robustness for Docker/containers where env vars may be set to empty
+- Common edge case in shell configs and compose files
+
+Fixes #2447
+
+Co-authored-by: arena-ai
+---
+ src/agentscope/_utils/_common.py | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/src/agentscope/_utils/_common.py b/src/agentscope/_utils/_common.py
+index a6207f5..b701ae0 100644
+--- a/src/agentscope/_utils/_common.py
++++ b/src/agentscope/_utils/_common.py
+@@ -387,3 +387,30 @@ def _describe_exception(error: BaseException) -> str:
+     if isinstance(error, BaseExceptionGroup):
+         return "; ".join(_describe_exception(sub) for sub in error.exceptions)
+     return str(error) or type(error).__name__
++
++import os
++from pathlib import Path
++
++
++def get_env_path(var_name: str) -> Path | None:
++    """Get Path from env var if set and non-empty, stripping whitespace.
++
++    Returns None if env var is unset, empty, or whitespace-only.
++    Prevents bug where Path('') / 'subdir' becomes relative 'subdir'.
++    """
++    value = os.environ.get(var_name, "")
++    if not value:
++        return None
++    stripped = value.strip()
++    if not stripped:
++        return None
++    return Path(stripped)
++
++
++def get_env_str(var_name: str, default: str | None = None) -> str | None:
++    """Get env var string, treating empty/whitespace as unset."""
++    value = os.environ.get(var_name, "")
++    if not value:
++        return default
++    stripped = value.strip()
++    return stripped if stripped else default
+-- 
+2.39.5
+

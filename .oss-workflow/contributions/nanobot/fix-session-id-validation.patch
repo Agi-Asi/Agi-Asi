@@ -1,0 +1,74 @@
+From 6607dcc276ae64825e98dbe7c32a0b903f4de3d9 Mon Sep 17 00:00:00 2001
+From: Arena Agent <arena@a2a.local>
+Date: Thu, 27 Aug 2026 08:04:58 +0000
+Subject: [PATCH] fix(security): harden safe_filename and add session ID
+ validation
+
+- Add empty/whitespace check to safe_filename, reject traversal
+- Add validate_session_id() with allowlist regex ^[a-zA-Z0-9_-]{1,128}$
+- Prevents path traversal via session IDs like ../../etc/passwd
+- Add get_env_path() helper that treats empty/whitespace as unset
+
+Fixes #5564
+
+Co-authored-by: arena-ai
+---
+ nanobot/utils/helpers.py | 41 ++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/nanobot/utils/helpers.py b/nanobot/utils/helpers.py
+index de6f898..d0b4251 100644
+--- a/nanobot/utils/helpers.py
++++ b/nanobot/utils/helpers.py
+@@ -364,9 +364,46 @@ _TOOL_RESULT_MAX_BUCKETS = 32
+ _TRUNCATED_SUFFIX = "\n... (truncated)"
+ 
+ 
++_SAFE_ID_PATTERN = re.compile(r'^[a-zA-Z0-9_-]{1,128}$')
++
++
+ def safe_filename(name: str) -> str:
+-    """Replace unsafe path characters with underscores."""
+-    return _UNSAFE_CHARS.sub("_", name).strip()
++    """Replace unsafe path characters with underscores.
++
++    Also handles empty/whitespace and prevents path traversal.
++    """
++    if not name or not name.strip():
++        raise ValueError("Filename must not be empty")
++    cleaned = _UNSAFE_CHARS.sub("_", name).strip()
++    if ".." in cleaned or cleaned in (".", ""):
++        raise ValueError(f"Invalid filename: {name!r} contains traversal")
++    return cleaned
++
++
++def validate_session_id(session_id: str) -> str:
++    """Validate session ID with allowlist regex.
++
++    Prevents path traversal via session IDs like ../../etc/passwd.
++    """
++    if not session_id or not session_id.strip():
++        raise ValueError("Session ID must not be empty")
++    session_id = session_id.strip()
++    if not _SAFE_ID_PATTERN.fullmatch(session_id):
++        raise ValueError(
++            f"Invalid session_id: {session_id!r}. Expected 1-128 alphanumeric, dash, underscore"
++        )
++    return session_id
++
++
++def get_env_path(var_name: str) -> Path | None:
++    """Get Path from env var, treating empty/whitespace as unset."""
++    value = os.environ.get(var_name, "")
++    if not value:
++        return None
++    stripped = value.strip()
++    if not stripped:
++        return None
++    return Path(stripped)
+ 
+ 
+ def image_placeholder_text(path: str | None, *, empty: str = "[image]") -> str:
+-- 
+2.39.5
+

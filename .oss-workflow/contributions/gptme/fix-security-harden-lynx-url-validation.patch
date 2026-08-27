@@ -1,0 +1,174 @@
+From fc056ac62557ee2c559c7e06a42c1b236a09d3f5 Mon Sep 17 00:00:00 2001
+From: Arena Agent <arena@a2a.local>
+Date: Thu, 27 Aug 2026 08:00:34 +0000
+Subject: [PATCH] fix(security): harden URL validation in lynx browser tool
+
+- Add empty URL and length checks (max 2048)
+- Validate netloc presence to prevent scheme-only URLs
+- Reject embedded credentials (user:pass@host) to prevent phishing/credential leak
+- Validate hostname not empty or path traversal
+- Secure cookie file with 0o600 permissions
+- Validate cookie names/values for injection
+- Improve cleanup with Path.unlink(missing_ok=True) and warning logs
+- Add input validation for search(): non-empty, max length 500, allowlisted engines
+- Add docstring and better error messages
+
+Fixes potential SSRF/bypass vectors while maintaining backward compatibility
+for legitimate http/https URLs. See #1021 for original file:// protection.
+
+Co-authored-by: arena-ai
+---
+ gptme/tools/_browser_lynx.py | 87 ++++++++++++++++++++++++++++++++++--
+ 1 file changed, 84 insertions(+), 3 deletions(-)
+
+diff --git a/gptme/tools/_browser_lynx.py b/gptme/tools/_browser_lynx.py
+index 69b7798..05ae189 100644
+--- a/gptme/tools/_browser_lynx.py
++++ b/gptme/tools/_browser_lynx.py
+@@ -6,6 +6,7 @@ import logging
+ import os
+ import subprocess
+ import tempfile
++from pathlib import Path
+ from urllib.parse import urlparse
+ 
+ logger = logging.getLogger(__name__)
+@@ -16,15 +17,47 @@ def _validate_url_scheme(url: str) -> None:
+ 
+     Security: Prevents file:// protocol from reading local files.
+     See: https://github.com/gptme/gptme/issues/1021
++
++    Additional hardening:
++    - Rejects empty URLs and URLs without host
++    - Rejects URLs with embedded credentials
++    - Validates netloc presence
+     """
++    if not url or not url.strip():
++        raise ValueError("URL must not be empty")
++
++    url = url.strip()
++    if len(url) > 2048:
++        raise ValueError("URL exceeds maximum length (2048)")
++
+     parsed = urlparse(url)
+     allowed_schemes = {"http", "https"}
++
++    # Scheme validation
+     if parsed.scheme.lower() not in allowed_schemes:
+         raise ValueError(
+             f"URL scheme '{parsed.scheme}' not allowed. "
+             f"Only {allowed_schemes} are permitted for security reasons."
+         )
+ 
++    # Host validation - prevent URLs like "https:" with no host or "https:///etc/passwd"
++    if not parsed.netloc:
++        raise ValueError(
++            f"URL must have a valid host: '{url}' appears to be missing host"
++        )
++
++    # Prevent credential embedding (e.g., https://user:pass@evil.com)
++    # This is a common phishing vector and can leak credentials in logs
++    if parsed.username or parsed.password:
++        raise ValueError(
++            "URL must not contain embedded credentials (user:password@host)"
++        )
++
++    # Basic host sanity - reject if host looks like path traversal or empty
++    hostname = parsed.hostname or ""
++    if not hostname or hostname in (".", ".."):
++        raise ValueError(f"URL has invalid host: '{hostname}'")
++
+ 
+ def read_url(url: str, cookies: dict | None = None) -> str:
+     # Security: validate URL scheme before passing to lynx
+@@ -34,19 +67,39 @@ def read_url(url: str, cookies: dict | None = None) -> str:
+     cmd = ["lynx", "--dump", url, "--display_charset=utf-8"]
+ 
+     cookie_file = None
++    fd = None
+     if cookies:
+         # Create Netscape-format cookie file for lynx
+         parsed = urlparse(url)
+         domain = parsed.hostname or ""
++        if not domain:
++            raise ValueError("Cannot create cookie file for URL without hostname")
++
+         fd, cookie_file = tempfile.mkstemp(suffix=".txt", prefix="lynx_cookies_")
+         try:
++            # Secure permissions: only owner can read/write
++            os.chmod(cookie_file, 0o600)
+             with os.fdopen(fd, "w") as f:
++                fd = None  # fd is now owned by file object
+                 f.write("# Netscape HTTP Cookie File\n")
+                 for name, value in cookies.items():
++                    if not name or "\n" in name or "\t" in name:
++                        raise ValueError(f"Invalid cookie name: {name!r}")
++                    if "\n" in str(value) or "\t" in str(value):
++                        raise ValueError(f"Invalid cookie value for {name!r}")
+                     # Format: domain, tail-match, path, secure, expiry, name, value
+                     f.write(f".{domain}\tTRUE\t/\tFALSE\t0\t{name}\t{value}\n")
+         except Exception:
+-            os.unlink(cookie_file)
++            if fd is not None:
++                try:
++                    os.close(fd)
++                except OSError:
++                    pass
++            if cookie_file and os.path.exists(cookie_file):
++                try:
++                    os.unlink(cookie_file)
++                except OSError:
++                    pass
+             cookie_file = None
+             raise
+         cmd.extend([f"-cookie_file={cookie_file}", "-accept_all_cookies"])
+@@ -64,11 +117,38 @@ def read_url(url: str, cookies: dict | None = None) -> str:
+         )
+         return p.stdout
+     finally:
+-        if cookie_file and os.path.exists(cookie_file):
+-            os.unlink(cookie_file)
++        if cookie_file:
++            try:
++                Path(cookie_file).unlink(missing_ok=True)
++            except OSError as e:
++                logger.warning(f"Failed to cleanup cookie file {cookie_file}: {e}")
+ 
+ 
+ def search(query: str, engine: str = "duckduckgo") -> str:
++    """Search the web using specified engine.
++
++    Args:
++        query: Search query, must be non-empty
++        engine: Search engine, one of 'google', 'duckduckgo'
++
++    Returns:
++        Search results as text
++
++    Raises:
++        ValueError: If query is empty or engine is unsupported
++    """
++    if not query or not query.strip():
++        raise ValueError("Search query must not be empty")
++    query = query.strip()
++    if len(query) > 500:
++        raise ValueError("Search query exceeds maximum length (500)")
++
++    allowed_engines = {"google", "duckduckgo"}
++    if engine not in allowed_engines:
++        raise ValueError(
++            f"Unknown search engine: {engine!r}. Allowed: {allowed_engines}"
++        )
++
+     if engine == "google":
+         # Use SOCS cookie (newer Google consent format) to bypass GDPR banner,
+         # and gl=us to avoid region-specific consent redirects.
+@@ -81,4 +161,5 @@ def search(query: str, engine: str = "duckduckgo") -> str:
+         )
+     if engine == "duckduckgo":
+         return read_url(f"https://lite.duckduckgo.com/lite/?q={query}")
++    # This should be unreachable due to allowlist check above, but kept for safety
+     raise ValueError(f"Unknown search engine: {engine}")
+-- 
+2.39.5
+

@@ -1,0 +1,66 @@
+From ecc436ee3902e3e1c6f959b258ecce1b135da912 Mon Sep 17 00:00:00 2001
+From: Arena Agent <arena@a2a.local>
+Date: Thu, 27 Aug 2026 08:03:54 +0000
+Subject: [PATCH] fix(config): handle empty/whitespace env vars as unset
+
+- Add getEnvTrimmed() that treats empty/whitespace as unset
+- Add getEnvBool() and getEnvInt() with validation and trimming
+- Prevents bug where env var set to empty string causes incorrect behavior
+- Common in Docker/compose where vars may be defined but empty
+- Improves robustness for container deployments
+
+Co-authored-by: arena-ai
+---
+ src/util/env.ts | 40 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+ create mode 100644 src/util/env.ts
+
+diff --git a/src/util/env.ts b/src/util/env.ts
+new file mode 100644
+index 0000000..93991e1
+--- /dev/null
++++ b/src/util/env.ts
+@@ -0,0 +1,40 @@
++/**
++ * Env var utilities - handle empty/whitespace as unset
++ */
++
++/**
++ * Get env var value, treating empty/whitespace as unset.
++ * Prevents bug where env var set to empty string yields incorrect path.
++ */
++export function getEnvTrimmed(varName: string): string | null {
++  const raw = process.env[varName];
++  if (!raw) return null;
++  const trimmed = raw.trim();
++  return trimmed || null;
++}
++
++/**
++ * Get env var as boolean, handling various truthy values.
++ * Trims and lowercases before check.
++ */
++export function getEnvBool(varName: string, defaultValue = false): boolean {
++  const raw = process.env[varName];
++  if (!raw) return defaultValue;
++  const trimmed = raw.trim().toLowerCase();
++  if (!trimmed) return defaultValue;
++  return ['1', 'true', 'yes', 'on'].includes(trimmed);
++}
++
++/**
++ * Get env var as integer with validation.
++ */
++export function getEnvInt(varName: string, defaultValue: number): number {
++  const raw = getEnvTrimmed(varName);
++  if (!raw) return defaultValue;
++  const parsed = parseInt(raw, 10);
++  if (isNaN(parsed)) {
++    console.warn(`Invalid integer for ${varName}: ${raw}, using default ${defaultValue}`);
++    return defaultValue;
++  }
++  return parsed;
++}
+-- 
+2.39.5
+

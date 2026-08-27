@@ -1,0 +1,152 @@
+From bcc0cdc735ec25c2856eb1978d115f7ef4be0f3b Mon Sep 17 00:00:00 2001
+From: Arena Agent <arena@a2a.local>
+Date: Thu, 27 Aug 2026 08:00:43 +0000
+Subject: [PATCH] fix(dirs): handle empty env vars and harden path handling
+
+- Add _get_env_path() helper that treats empty/whitespace-only env vars as unset
+  Prevents bug where XDG_DATA_HOME='' yields Path('') / 'gptme' -> relative 'gptme'
+  instead of falling back to platformdirs default
+- Apply to XDG_DATA_HOME, XDG_STATE_HOME, GPTME_LOGS_HOME, GPTME_WORKSPACE
+- In get_workspace(), check for empty stdout from git before Path()
+- In _get_project_git_dir_call(), handle FileNotFoundError and empty output
+- In get_profile_memory_dir(), validate profile_name non-empty and no path traversal
+- Wrap mkdir in _init_paths() with try/except to avoid crash on permission errors
+- Improves robustness for CI, containers, and edge-case env setups
+
+Fixes potential issues when env vars are set to empty string in Docker or shell configs
+---
+ gptme/dirs.py | 57 ++++++++++++++++++++++++++++++++++++++-------------
+ 1 file changed, 43 insertions(+), 14 deletions(-)
+
+diff --git a/gptme/dirs.py b/gptme/dirs.py
+index 108259d..c20e72e 100644
+--- a/gptme/dirs.py
++++ b/gptme/dirs.py
+@@ -11,6 +11,21 @@ from .util.git_cmd import GIT_CMD
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _get_env_path(var_name: str) -> Path | None:
++    """Get Path from env var if set and non-empty, stripping whitespace.
++
++    Returns None if env var is unset, empty, or whitespace-only.
++    This prevents bugs where Path('') / 'gptme' becomes relative 'gptme'.
++    """
++    value = os.environ.get(var_name, "")
++    if not value:
++        return None
++    stripped = value.strip()
++    if not stripped:
++        return None
++    return Path(stripped)
++
++
+ def get_config_dir() -> Path:
+     return Path(user_config_dir("gptme"))
+ 
+@@ -25,8 +40,8 @@ def get_pt_history_file() -> Path:
+ 
+ def get_data_dir() -> Path:
+     # used in testing, so must take precedence
+-    if "XDG_DATA_HOME" in os.environ:
+-        return Path(os.environ["XDG_DATA_HOME"]) / "gptme"
++    if env_path := _get_env_path("XDG_DATA_HOME"):
++        return env_path / "gptme"
+ 
+     # just a workaround for me personally
+     old = Path("~/.local/share/gptme").expanduser()
+@@ -42,15 +57,15 @@ def get_state_dir() -> Path:
+     Used for recovery artifacts and other state that should persist between
+     invocations but is not important enough to back up — checkpoints, etc.
+     """
+-    if "XDG_STATE_HOME" in os.environ:
+-        return Path(os.environ["XDG_STATE_HOME"]) / "gptme"
++    if env_path := _get_env_path("XDG_STATE_HOME"):
++        return env_path / "gptme"
+     return Path(user_state_dir("gptme"))
+ 
+ 
+ def get_logs_dir() -> Path:
+     """Get the path for **conversation logs** (not to be confused with the logger file)"""
+-    if "GPTME_LOGS_HOME" in os.environ:
+-        path = Path(os.environ["GPTME_LOGS_HOME"])
++    if env_path := _get_env_path("GPTME_LOGS_HOME"):
++        path = env_path
+     else:
+         path = get_data_dir() / "logs"
+     path.mkdir(parents=True, exist_ok=True)
+@@ -101,8 +116,8 @@ def _get_project_git_dir_call() -> Path | None:
+             check=True,
+             timeout=10,
+         ).stdout.strip()
+-        return Path(projectdir)
+-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
++        return Path(projectdir) if projectdir else None
++    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
+         return None
+ 
+ 
+@@ -110,15 +125,15 @@ def get_workspace() -> Path:
+     """Get the agent workspace directory.
+ 
+     Detection order:
+-    1. GPTME_WORKSPACE environment variable
++    1. GPTME_WORKSPACE environment variable (if set and non-empty)
+     2. Git root, traversing to parent repo if in a submodule
+     3. Current working directory
+ 
+     Handles git submodules: if `.git` is a file (not a directory),
+     we're in a submodule and the parent repo root is returned instead.
+     """
+-    if workspace := os.environ.get("GPTME_WORKSPACE"):
+-        return Path(workspace)
++    if env_path := _get_env_path("GPTME_WORKSPACE"):
++        return env_path
+ 
+     try:
+         result = subprocess.run(
+@@ -129,7 +144,10 @@ def get_workspace() -> Path:
+             timeout=5,
+         )
+         if result.returncode == 0:
+-            git_root = Path(result.stdout.strip())
++            stdout = result.stdout.strip()
++            if not stdout:
++                return Path.cwd()
++            git_root = Path(stdout)
+             # If .git is a file, we're in a submodule — find the parent repo
+             if (git_root / ".git").is_file():
+                 try:
+@@ -162,8 +180,16 @@ def get_profile_memory_dir(profile_name: str) -> Path:
+ 
+     Returns:
+         Path to the memory directory (created if it doesn't exist)
++
++    Raises:
++        ValueError: If profile_name is empty or contains path traversal
+     """
+-    path = get_data_dir() / "memories" / "profiles" / profile_name
++    if not profile_name or not profile_name.strip():
++        raise ValueError("profile_name must not be empty")
++    # Prevent path traversal
++    if ".." in profile_name or "/" in profile_name or "\\" in profile_name:
++        raise ValueError(f"Invalid profile_name: {profile_name!r} contains path separators")
++    path = get_data_dir() / "memories" / "profiles" / profile_name.strip()
+     path.mkdir(parents=True, exist_ok=True)
+     return path
+ 
+@@ -228,7 +254,10 @@ def _migrate_readline_history():
+ def _init_paths():
+     # create all paths
+     for path in [get_config_dir(), get_data_dir(), get_logs_dir()]:
+-        path.mkdir(parents=True, exist_ok=True)
++        try:
++            path.mkdir(parents=True, exist_ok=True)
++        except OSError as e:
++            logger.warning(f"Failed to create directory {path}: {e}")
+ 
+     _migrate_readline_history()
+ 
+-- 
+2.39.5
+

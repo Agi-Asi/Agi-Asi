@@ -1,0 +1,88 @@
+From 6420ff2e90644cd555d9ec095d515b7a81171d09 Mon Sep 17 00:00:00 2001
+From: Arena Agent <arena@a2a.local>
+Date: Thu, 27 Aug 2026 08:05:14 +0000
+Subject: [PATCH] feat: add env handling best practices skill
+
+- Covers empty/whitespace env var bug and fix
+- Includes Python and TS examples
+- References real fixes from gptme, qwen-code, deer-flow, agentscope
+- Follows skill template
+
+Co-authored-by: arena-ai
+---
+ skills/env-handling-best-practices/SKILL.md | 63 +++++++++++++++++++++
+ 1 file changed, 63 insertions(+)
+ create mode 100644 skills/env-handling-best-practices/SKILL.md
+
+diff --git a/skills/env-handling-best-practices/SKILL.md b/skills/env-handling-best-practices/SKILL.md
+new file mode 100644
+index 0000000..e4b32bd
+--- /dev/null
++++ b/skills/env-handling-best-practices/SKILL.md
+@@ -0,0 +1,63 @@
++---
++name: env-handling-best-practices
++description: Best practices for handling environment variables in agent frameworks - empty/whitespace handling, validation, path resolution
++origin: ECC
++---
++
++# Env Handling Best Practices
++
++## Problem
++
++Env vars like `XDG_DATA_HOME`, `QWEN_HOME`, `GPTME_WORKSPACE` may be set to empty string in Docker or shell misconfig:
++
++```python
++# Bug
++if "XDG_DATA_HOME" in os.environ:
++    path = Path(os.environ["XDG_DATA_HOME"]) / "myapp"
++# If XDG_DATA_HOME="", Path("") / "myapp" -> "myapp" (relative, wrong!)
++```
++
++## Solution
++
++Helper that treats empty/whitespace as unset:
++
++```python
++import os
++from pathlib import Path
++
++def get_env_path(var: str) -> Path | None:
++    val = os.environ.get(var, "").strip()
++    return Path(val) if val else None
++
++# Usage
++if (env_path := get_env_path("XDG_DATA_HOME")) is not None:
++    path = env_path / "myapp"
++else:
++    path = default_path
++```
++
++```ts
++function getEnvPath(varName: string): string | null {
++  const raw = process.env[varName];
++  if (!raw) return null;
++  const trimmed = raw.trim();
++  return trimmed || null;
++}
++```
++
++## Checklist
++
++- [ ] Trim env vars
++- [ ] Treat empty/whitespace as unset
++- [ ] Validate path is absolute or handle relative
++- [ ] Add tests for empty string case
++- [ ] Document in README
++
++## Examples from Real Fixes
++
++- gptme: `gptme/dirs.py` - XDG_DATA_HOME, XDG_STATE_HOME, GPTME_LOGS_HOME, GPTME_WORKSPACE
++- qwen-code: `packages/core/src/config/storage.ts` - QWEN_HOME, QWEN_RUNTIME_DIR
++- deer-flow: `backend/app/gateway/auth/config.py` - AUTH_JWT_SECRET
++- agentscope: `_utils/_common.py` - XDG_*, AGENTSCOPE_*_DIR
++```
++
+-- 
+2.39.5
+

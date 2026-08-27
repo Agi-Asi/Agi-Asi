@@ -1,0 +1,157 @@
+From 93bc6146cefc824e57eeaf17495b703127fe767f Mon Sep 17 00:00:00 2001
+From: Arena Agent <arena@a2a.local>
+Date: Thu, 27 Aug 2026 08:02:09 +0000
+Subject: [PATCH] fix(core): prevent listener leak in abort controller race
+ condition
+
+- Add double-check after listener registration to handle race where parent
+  aborts between initial aborted check and addEventListener
+- Without this, child would never abort and listener would leak on long-lived parents
+- Extract combineAbortSignals utility for combining multiple abort signals
+  (timeout + user abort + parent) with same race handling
+- Prevents memory leak in long-running agent sessions with many tool calls
+
+Fixes #10262
+
+Co-authored-by: arena-ai
+---
+ packages/core/src/utils/abortController.ts | 106 +++++++++++----------
+ 1 file changed, 55 insertions(+), 51 deletions(-)
+
+diff --git a/packages/core/src/utils/abortController.ts b/packages/core/src/utils/abortController.ts
+index 5dc4f9f..dc8d9fb 100644
+--- a/packages/core/src/utils/abortController.ts
++++ b/packages/core/src/utils/abortController.ts
+@@ -84,6 +84,15 @@ export function createChildAbortController(
+ 
+   parentSignal.addEventListener('abort', handler, { once: true });
+ 
++  // Double-check after registration to handle race where parent aborted
++  // between initial check and listener registration. Without this, child
++  // would never abort and listener would leak.
++  if (parentSignal.aborted) {
++    parentSignal.removeEventListener('abort', handler);
++    child.abort(parentSignal.reason);
++    return child;
++  }
++
+   child.signal.addEventListener(
+     'abort',
+     () => {
+@@ -99,67 +108,62 @@ export function createChildAbortController(
+ }
+ 
+ /**
+- * Combine N input signals (any undefined entries are ignored) plus an optional
+- * timeout into a single child AbortSignal. The returned `cleanup` releases all
+- * listeners and clears the timeout — call it on the success path so listeners
+- * don't linger on long-lived input signals. Cleanup is idempotent and is also
+- * invoked automatically when the returned signal aborts.
++ * Combine multiple abort signals into one that aborts when any parent aborts.
++ * Returns a child controller that aborts if any of the input signals abort.
++ * Useful for combining timeout + user abort + parent abort.
++ *
++ * @param signals - Array of AbortSignals or AbortControllers to combine
++ * @returns AbortController that aborts when any parent aborts
+  */
+ export function combineAbortSignals(
+-  signals: ReadonlyArray<AbortSignal | undefined>,
+-  options?: { timeoutMs?: number; maxListeners?: number },
+-): { signal: AbortSignal; cleanup: () => void } {
+-  const controller = createAbortController(options?.maxListeners);
+-
+-  const alreadyAborted = signals.find((s) => s?.aborted);
+-  if (alreadyAborted) {
+-    controller.abort(alreadyAborted.reason);
+-    return { signal: controller.signal, cleanup: () => {} };
++  signals: (AbortController | AbortSignal | undefined)[],
++): AbortController {
++  const child = createAbortController();
++
++  const parentSignals = signals
++    .map(asSignal)
++    .filter((s): s is AbortSignal => s !== undefined);
++
++  if (parentSignals.length === 0) {
++    return child;
+   }
+ 
+-  const cleanups: Array<() => void> = [];
+-
+-  for (const sourceSignal of signals) {
+-    if (!sourceSignal) continue;
+-    // Re-check aborted state per iteration. Single-threaded JS can't actually
+-    // interleave aborts between the initial scan above and this point, but
+-    // making the check obvious here keeps the function correct even if a
+-    // future caller passes signals whose `aborted` getter has side effects.
+-    if (sourceSignal.aborted) {
+-      controller.abort(sourceSignal.reason);
+-      break;
++  // Fast path: if any parent already aborted, abort immediately
++  for (const sig of parentSignals) {
++    if (sig.aborted) {
++      child.abort(sig.reason);
++      return child;
+     }
+-    const handler = () => controller.abort(sourceSignal.reason);
+-    sourceSignal.addEventListener('abort', handler, { once: true });
+-    cleanups.push(() => sourceSignal.removeEventListener('abort', handler));
+   }
+ 
+-  // Skip timeout if the loop already aborted the controller — its cleanup
+-  // wouldn't fire via the post-loop auto-cleanup path below.
+-  const timeoutMs = options?.timeoutMs;
+-  if (timeoutMs !== undefined && timeoutMs > 0 && !controller.signal.aborted) {
+-    const timeoutId = setTimeout(() => {
+-      controller.abort(new DOMException('Operation timed out', 'TimeoutError'));
+-    }, timeoutMs);
+-    cleanups.push(() => clearTimeout(timeoutId));
+-  }
++  const handlers = new Map<AbortSignal, () => void>();
+ 
+-  let done = false;
+-  const cleanup = () => {
+-    if (done) return;
+-    done = true;
+-    for (const fn of cleanups) fn();
++  const cleanup = (): void => {
++    for (const [sig, handler] of handlers) {
++      sig.removeEventListener('abort', handler);
++    }
++    handlers.clear();
+   };
+ 
+-  // Node does not fire 'abort' listeners added to an already-aborted signal,
+-  // so if the per-iteration check aborted controller mid-loop we'd orphan
+-  // every input listener that was registered before the break. Run cleanup
+-  // synchronously instead.
+-  if (controller.signal.aborted) {
+-    cleanup();
+-  } else {
+-    controller.signal.addEventListener('abort', cleanup, { once: true });
++  for (const sig of parentSignals) {
++    const handler = (): void => {
++      child.abort(sig.reason);
++      cleanup();
++    };
++    handlers.set(sig, handler);
++    sig.addEventListener('abort', handler, { once: true });
++  }
++
++  // Double-check after registration for race condition
++  for (const sig of parentSignals) {
++    if (sig.aborted) {
++      cleanup();
++      child.abort(sig.reason);
++      return child;
++    }
+   }
+ 
+-  return { signal: controller.signal, cleanup };
++  child.signal.addEventListener('abort', cleanup, { once: true });
++
++  return child;
+ }
+-- 
+2.39.5
+

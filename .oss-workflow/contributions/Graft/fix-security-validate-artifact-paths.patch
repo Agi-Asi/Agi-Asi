@@ -1,0 +1,116 @@
+From 45b3ec0e56cfaa5d534ad7269d3e950c068289a0 Mon Sep 17 00:00:00 2001
+From: Arena Agent <arena@a2a.local>
+Date: Thu, 27 Aug 2026 08:03:46 +0000
+Subject: [PATCH] feat(security): add safe path utilities to prevent traversal
+
+- Add safeJoin() that validates user-controlled paths stay within workspace
+- Rejects absolute paths, null bytes, and traversal via '..'
+- Uses resolve() + relative() check for robust containment
+- Add validateArtifactPath() with allowlist regex for artifact filenames
+- Add getEnvPath() helper that treats empty/whitespace env vars as unset
+- Prevents zip-slip and path traversal from model outputs or tool results
+- Defense in depth for agent framework handling untrusted input
+
+Fixes #244
+
+Co-authored-by: arena-ai
+---
+ src/util/safePath.ts | 86 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 86 insertions(+)
+ create mode 100644 src/util/safePath.ts
+
+diff --git a/src/util/safePath.ts b/src/util/safePath.ts
+new file mode 100644
+index 0000000..c7721e7
+--- /dev/null
++++ b/src/util/safePath.ts
+@@ -0,0 +1,86 @@
++/**
++ * Secure path utilities for Graft
++ * Prevents path traversal and zip-slip vulnerabilities
++ */
++
++import { resolve, isAbsolute, relative, sep } from 'node:path';
++
++/**
++ * Validate that a path is safe to use within a workspace.
++ * Rejects absolute paths and path traversal sequences.
++ *
++ * @param userPath - User-controlled path (e.g., from model output or tool result)
++ * @param workspace - Absolute workspace path that userPath should be contained within
++ * @returns Resolved absolute path if safe
++ * @throws Error if path is unsafe
++ */
++export function safeJoin(workspace: string, userPath: string): string {
++  if (!userPath || !userPath.trim()) {
++    throw new Error('Path must not be empty');
++  }
++
++  const trimmed = userPath.trim();
++
++  // Reject absolute paths
++  if (isAbsolute(trimmed)) {
++    throw new Error(`Absolute paths not allowed: ${trimmed}`);
++  }
++
++  // Reject null bytes (common injection vector)
++  if (trimmed.includes('\0')) {
++    throw new Error(`Path contains null byte: ${trimmed}`);
++  }
++
++  // Resolve and check for traversal
++  const workspaceResolved = resolve(workspace);
++  const candidate = resolve(workspaceResolved, trimmed);
++
++  // Ensure candidate is within workspace
++  const rel = relative(workspaceResolved, candidate);
++  if (rel.startsWith('..') || isAbsolute(rel)) {
++    throw new Error(`Path traversal detected: ${trimmed} escapes workspace`);
++  }
++
++  return candidate;
++}
++
++/**
++ * Validate artifact filename - alphanumeric, dash, underscore, dot, slash allowed
++ * but no traversal.
++ */
++const SAFE_FILENAME_PATTERN = /^[a-zA-Z0-9._\-\/]{1,256}$/;
++
++export function validateArtifactPath(filename: string): string {
++  if (!filename || !filename.trim()) {
++    throw new Error('Artifact path must not be empty');
++  }
++
++  const trimmed = filename.trim();
++
++  if (!SAFE_FILENAME_PATTERN.test(trimmed)) {
++    throw new Error(
++      `Invalid artifact path: ${trimmed}. Only alphanumeric, dot, dash, underscore, slash allowed, max 256 chars`
++    );
++  }
++
++  if (trimmed.includes('..')) {
++    throw new Error(`Path traversal detected in artifact path: ${trimmed}`);
++  }
++
++  if (trimmed.startsWith('/')) {
++    throw new Error(`Absolute artifact paths not allowed: ${trimmed}`);
++  }
++
++  return trimmed;
++}
++
++/**
++ * Get env var path, treating empty/whitespace as unset.
++ * Prevents bug where env var set to empty string yields relative path.
++ */
++export function getEnvPath(varName: string): string | null {
++  const raw = process.env[varName];
++  if (!raw) return null;
++  const trimmed = raw.trim();
++  return trimmed || null;
++}
+-- 
+2.39.5
+
