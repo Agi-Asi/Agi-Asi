@@ -24,6 +24,7 @@
     "prepare": "husky",
     "test": "vitest",
     "type-check": "tsc --noEmit",
+    "ci:check": "pnpm format:check && pnpm type-check && pnpm test --run",
     "publish:snapshot": "npm version prerelease --preid=snapshot --no-git-tag-version && npm publish --tag snapshot"
   },
   "lint-staged": {
